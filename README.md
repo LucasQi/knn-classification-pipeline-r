@@ -1,94 +1,61 @@
-# KNN Classification Pipeline in R
+# Predicting term-deposit subscriptions with KNN in R
 
-A classification project using K-Nearest Neighbors (KNN) in R, developed as my individual contribution to a five-person AMS 580 team project at Stony Brook University.
+Can a bank identify likely subscribers before it knows how long a marketing call will
+last? I built this k-nearest neighbors (KNN) pipeline for a five-person AMS 580
+classification project at Stony Brook University. The results below come from a
+portfolio reanalysis of my individual work on preprocessing, class balancing,
+model selection and evaluation.
 
-## Project Context
+**On 8,237 held-out records, KNN identified 552 of the 928 subscribers (59.5%) and
+flagged 1,148 non-subscribers.** Always predicting “no” achieved 88.7% accuracy
+because subscriptions were uncommon. That baseline missed every subscriber.
+KNN achieved 81.5% accuracy and improved balanced accuracy from 0.500 to **0.719**.
+Its precision was 32.5%, or about one subscriber per three positive predictions.
 
-The original course project was completed collaboratively by a five-person team and involved building and evaluating classification models using separate training and testing datasets.
+![KNN detects subscribers that the majority-class baseline misses. The chart compares balanced accuracy, sensitivity, specificity, accuracy, F1 and AUC.](docs/images/knn_test_metrics.png)
 
-This repository contains only **my KNN-related contribution** to the project. Other team members developed additional modeling components, which are intentionally not included here.
+**[Read the full analysis on GitHub](analysis/knn_classification.md)** ·
+[View the notebook](analysis/knn_classification.Rmd) ·
+[Inspect the preprocessing and scoring code](analysis/knn_helpers.R)
 
-The course required model development using the training data, with validation or cross-validation used for model selection and the provided test set reserved for final evaluation.
+## How the model was selected
 
-## Collaboration
+1. Start with the course training CSV, remove nine repeated full records, and make a
+   stratified 75/25 fitting and validation split. Exclude call duration because it is
+   only known after the call.
+2. Learn the preprocessing on the fitting rows. Standardize numeric features,
+   encode nominal categories symmetrically for distance calculations, and draw a
+   balanced KNN reference sample. Validation and test keep their class proportions.
+3. Compare **k = 5, 11, 21, 31 and 41**. **k = 41** had the highest validation
+   balanced accuracy (0.750). Refit using the full deduplicated development file,
+   then evaluate on the supplied test CSV.
 
-This repository represents only my documented contribution to the original team project. The complete collaborative source code is not included in order to keep individual contributions clearly separated.
+The report includes all five validation results, the held-out confusion matrix
+and the effect of repeated test records. The course split evaluates historical
+campaigns. Performance on future campaigns or previously unseen customers is unknown.
 
-## My Contribution
+## Reproduce the analysis
 
-My work focused on the K-Nearest Neighbors classification pipeline, including:
+Both CSVs are included. The reference run used R 4.6.0 and Pandoc 3.8.3.
+The rendered report lists the R package versions. Run these commands from a terminal
+with R and Pandoc available.
 
-- Preparing predictors for distance-based classification
-- Creating training and validation subsets
-- Standardizing numerical predictors using training-set statistics
-- Encoding categorical variables for KNN
-- Aligning predictor structures across training, validation, and test data
-- Removing near-zero-variance predictors
-- Addressing class imbalance through balanced training samples
-- Evaluating multiple values of `k`
-- Selecting the final `k` using validation performance
-- Evaluating the selected model on the held-out test set
-- Reporting classification metrics and confusion-matrix results
-
-## Technology
-
-- R
-- caret
-- class
-- pROC
-- dplyr
-- tidyverse
-
-## Model Selection
-
-Multiple values of `k` were evaluated using the validation set, with
-balanced accuracy used as the primary selection metric because of class imbalance.
-
-![KNN Validation Performance](docs/images/knn_validation_by_k.png)
-
-The validation results selected **k = 31** for the final KNN model.
-
-## Final Test Performance
-
-The selected model was evaluated once on the held-out test set.
-
-![KNN Test Metrics](docs/images/knn_test_metrics.png)
-
-The model achieved approximately:
-
-- Accuracy: 0.798
-- Sensitivity: 0.607
-- Specificity: 0.822
-- Balanced Accuracy: 0.714
-- F1 Score: 0.403
-- AUC: 0.762
-
-### Confusion Matrix
-
-![KNN Test Confusion Matrix](docs/images/knn_confusion_matrix.png)
-
-## Repository Structure
-
-```text
-knn-classification-pipeline-r/
-│
-├── README.md
-├── .gitignore
-├── .gitattributes
-│
-├── analysis/
-│   └── analysis/knn_classification.Rmd
-│
-├── data/
-│   ├── training_data.csv
-│   └── testing_data.csv
-│
-└── docs/
-    └── images/
-        ├── knn_validation_by_k.png
-        ├── knn_test_metrics.png
-        └── knn_confusion_matrix.png
+```sh
+git clone https://github.com/LucasQi/knn-classification-pipeline-r.git
+cd knn-classification-pipeline-r
+Rscript -e "install.packages(c('caret', 'class', 'recipes', 'pROC', 'ggplot2', 'knitr', 'rmarkdown'), repos='https://cloud.r-project.org')"
+Rscript tests/pipeline_checks.R
+Rscript -e "rmarkdown::render('analysis/knn_classification.Rmd', output_format='github_document')"
 ```
-## Disclaimer
 
-This project was completed for academic and educational purposes.
+Open `analysis/knn_classification.md` to see the results. To create the HTML report
+with expandable code, run `Rscript -e "rmarkdown::render('analysis/knn_classification.Rmd')"`
+or open the notebook in RStudio and choose **Knit to HTML**.
+
+## Data credit
+
+S. Moro, P. Rita and P. Cortez (2014), *Bank Marketing*, UCI Machine Learning
+Repository. The course CSVs split the 41,188 records in `bank-additional-full.csv`
+into training and testing files. The target `y` records whether the client
+subscribed to a term deposit. [Dataset and citation](https://doi.org/10.24432/C5K306) ·
+[CC BY 4.0 license](https://creativecommons.org/licenses/by/4.0/)
