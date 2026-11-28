@@ -48,3 +48,6 @@ rsconnect/
 
 # macOS
 .DS_Store
+
+# Local HTML report
+/analysis/knn_classification.html

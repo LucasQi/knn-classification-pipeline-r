@@ -1,702 +1,199 @@
 ---
-title: "KNN Classification Pipeline"
-subtitle: "AMS 580 Team Project — Individual Contribution"
+title: "Predicting term-deposit subscriptions with k-nearest neighbors"
 author: "Fei Qi"
-date: "2026"
 output:
   html_document:
     toc: true
     toc_float: true
+    code_folding: hide
+  github_document:
+    html_preview: false
 ---
 
 ```{r setup, include=FALSE}
-knitr::opts_chunk$set(
-  echo = TRUE,
-  message = FALSE,
-  warning = FALSE
-)
+knitr::opts_chunk$set(echo = !identical(knitr::pandoc_to(), "gfm"), message = FALSE)
+options(knitr.kable.NA = "—")
+library(ggplot2)
+source("knn_helpers.R", local = TRUE)
+fmt <- function(n) format(n, big.mark = ",", trim = TRUE)
+pct <- function(x) sprintf("%.1f%%", 100 * x)
+images <- "../docs/images"
+dir.create(images, recursive = TRUE, showWarnings = FALSE)
 ```
 
-# Project Overview
+Can a bank identify likely subscribers without knowing how long a marketing call
+will last? I built the k-nearest neighbors (KNN) classifier for a five-person
+AMS 580 project at Stony Brook University. Each row is a campaign record.
+The positive outcome, `yes`, means the client subscribed to a term deposit.
 
-This analysis presents my K-Nearest Neighbors (KNN) contribution to a five-person AMS 580 classification project.
+## Data and evaluation design
 
-The workflow uses the provided training dataset for model development, creates a separate validation subset for hyperparameter selection, and reserves the provided testing dataset for final evaluation.
+The course supplied training and test CSVs from the 41,188-row
+`bank-additional-full` dataset. Their combined records match the UCI source,
+including repeated rows. The columns cover customer characteristics, campaign
+history and economic indicators. Call duration is excluded because it is only
+known once the call ends. [UCI Bank Marketing dataset](https://doi.org/10.24432/C5K306)
 
-Because the response variable is imbalanced, balanced accuracy is used as the primary validation metric. Accuracy, sensitivity, specificity, F1 score, and AUC are also reported.
-
-# Libraries
-
-```{r}
-library(tidyverse)
-library(caret)
-library(class)
-library(pROC)
-library(readr)
-```
-
-# Load Data
-
-```{r}
-training_data <- read.csv("../data/training_data.csv")
-testing_data  <- read.csv("../data/testing_data.csv")
-
-dim(training_data)
-dim(testing_data)
-table(training_data$y)
-```
-
-# Train / Validation / Test Design
-
-The provided training dataset is split into model-training and validation subsets. The provided testing dataset is kept separate and is not used to select `k`.
-
-```{r}
+```{r split}
+course_train <- read.csv("../data/training_data.csv")
+development <- unique(course_train)
 set.seed(123)
-
-train_index <- createDataPartition(
-  training_data$y,
-  p = 0.75,
-  list = FALSE
-)
-
-train_raw <- training_data[train_index, ]
-valid_raw <- training_data[-train_index, ]
-test_raw  <- testing_data
+fit_index <- as.vector(caret::createDataPartition(response(development$y), p = 0.75, list = FALSE))
+fit_data <- development[fit_index, ]
+validation <- development[-fit_index, ]
 ```
 
-# Preprocessing
+The supplied training file contains `r fmt(nrow(course_train))` rows.
+Removing `r nrow(course_train) - nrow(development)` repeated full records before splitting
+keeps exact copies from entering both sides of the validation split. Stratifying
+on the outcome assigned `r fmt(nrow(fit_data))` records to fitting and
+`r fmt(nrow(validation))` to validation.
 
-The preprocessing workflow removes `duration`, converts `pdays` into a prior-contact indicator, applies log transformations to skewed count variables, converts character variables to factors, standardizes numeric predictors using training-set statistics only, and prepares dummy-variable matrices for KNN.
+## Choosing the neighborhood
 
-## Basic Cleaning
+For each fit, the preprocessing uses only the fitting partition. It converts
+`pdays = 999` into a prior-contact indicator, log-transforms the two contact
+counts, filters near-zero-variance source variables and standardizes the retained
+numeric predictors. Each retained category gets its own indicator, so changing
+between two levels contributes the same squared distance whichever pair is
+compared. A new category at prediction time gets a dedicated indicator.
 
-```{r}
-basic_clean <- function(df) {
+The filter drops the prior-contact indicator in the reference run because nearly
+all fitting records share the same value.
 
-  # Remove duration to avoid using information unavailable before the outcome.
-  if ("duration" %in% names(df)) {
-    df$duration <- NULL
-  }
+KNN uses Euclidean distance. The reference sample contains equal numbers from
+each class, sampled without replacement. Validation retains the course prevalence.
+The score for `yes` is the fraction of neighboring votes for subscription. The
+balanced reference sample means this fraction is not a calibrated subscription
+probability.
 
-  # Convert pdays into a binary prior-contact indicator.
-  if ("pdays" %in% names(df)) {
-    df$pdays_contacted_before <- ifelse(df$pdays == 999, "no", "yes")
-    df$pdays_contacted_before <- factor(df$pdays_contacted_before)
-    df$pdays <- NULL
-  }
-
-  # Log-transform skewed count variables.
-  if ("campaign" %in% names(df)) {
-    df$campaign <- log1p(df$campaign)
-  }
-
-  if ("previous" %in% names(df)) {
-    df$previous <- log1p(df$previous)
-  }
-
-  # Convert character variables to factors.
-  df <- df %>%
-    mutate(across(where(is.character), as.factor))
-
-  # Standardize response levels.
-  df$y <- factor(df$y, levels = c("no", "yes"))
-
-  df
-}
-
-train_clean <- basic_clean(train_raw)
-valid_clean <- basic_clean(valid_raw)
-test_clean  <- basic_clean(test_raw)
+```{r validate}
+model <- fit_knn(fit_data)
+x_validation <- encode_knn(model, validation)
+k_grid <- c(5L, 11L, 21L, 31L, 41L)
+validation_metrics <- do.call(rbind, lapply(k_grid, function(k) {
+  votes <- predict_votes(model, x_validation, k)
+  evaluate_votes(validation$y, votes)$metrics
+}))
+validation_results <- data.frame(k = k_grid, validation_metrics, check.names = FALSE)
+best <- which.max(validation_results[["Balanced accuracy"]])
+best_k <- k_grid[best]
+knitr::kable(validation_results, digits = 3, row.names = FALSE)
 ```
 
-## Match Factor Levels
+The criterion is balanced accuracy, the mean of the subscription detection rate
+(sensitivity) and the non-subscription detection rate (specificity). The smaller
+neighborhood wins an exact tie. Of the five candidates, **k = `r best_k`**
+scored highest at **`r sprintf("%.3f", validation_results[["Balanced accuracy"]][best])`**.
+This comparison covers only the five course grid values.
 
-Validation and test categorical variables are aligned to the factor levels learned from the training subset.
-
-```{r}
-factor_cols <- names(train_clean)[sapply(train_clean, is.factor)]
-factor_cols <- setdiff(factor_cols, "y")
-
-for (col in factor_cols) {
-  train_levels <- levels(train_clean[[col]])
-
-  valid_clean[[col]] <- factor(
-    valid_clean[[col]],
-    levels = train_levels
-  )
-
-  test_clean[[col]] <- factor(
-    test_clean[[col]],
-    levels = train_levels
-  )
-}
+```{r validation-figure}
+p_k <- ggplot(validation_results, aes(k, `Balanced accuracy`)) +
+  geom_line(colour = "#386475", linewidth = 0.9) +
+  geom_point(colour = "#386475", size = 2.7) +
+  geom_point(data = validation_results[best, ], colour = "#a44022", size = 4) +
+  scale_x_continuous(breaks = k_grid) +
+  labs(title = "Selecting the number of neighbors", x = "Neighbors (k)",
+       y = "Validation balanced accuracy", subtitle = sprintf("Selected k = %d", best_k)) +
+  theme_minimal(base_size = 13)
+ggsave(file.path(images, "knn_validation_by_k.png"), p_k, width = 7, height = 4, dpi = 140, bg = "white")
 ```
 
-## Standardize Numeric Predictors
+![Validation balanced accuracy for the five neighborhood sizes. The selected size is highlighted.](../docs/images/knn_validation_by_k.png)
 
-Numeric means and standard deviations are estimated from the training subset only and then applied to validation and test data.
+## Held-out test results
 
-```{r}
-numeric_cols <- names(train_clean)[sapply(train_clean, is.numeric)]
+After selecting k, I refit the preprocessing and resampled the reference set
+using the full deduplicated development file. I used the selected model to score
+each row in the provided test file once. The metrics and charts reuse that one
+set of predictions. A classifier that always predicts the most frequent
+development outcome supplies the baseline.
 
-train_means <- sapply(
-  train_clean[numeric_cols],
-  mean,
-  na.rm = TRUE
-)
-
-train_sds <- sapply(
-  train_clean[numeric_cols],
-  sd,
-  na.rm = TRUE
-)
-
-# Avoid division by zero for constant predictors.
-train_sds[train_sds == 0] <- 1
-
-for (col in numeric_cols) {
-  train_clean[[col]] <- (
-    train_clean[[col]] - train_means[col]
-  ) / train_sds[col]
-
-  valid_clean[[col]] <- (
-    valid_clean[[col]] - train_means[col]
-  ) / train_sds[col]
-
-  test_clean[[col]] <- (
-    test_clean[[col]] - train_means[col]
-  ) / train_sds[col]
-}
+```{r test}
+final_model <- fit_knn(development)
+test <- read.csv("../data/testing_data.csv")
+test_votes <- predict_votes(final_model, encode_knn(final_model, test), best_k)
+result <- evaluate_votes(test$y, test_votes)
+majority <- names(which.max(table(response(development$y))))
+baseline_votes <- data.frame(label = rep(majority, nrow(test)),
+                             yes_vote = rep(as.numeric(majority == "yes"), nrow(test)))
+baseline <- evaluate_votes(test$y, baseline_votes)
+comparison <- rbind(KNN = result$metrics, "Majority class" = baseline$metrics)
+knitr::kable(comparison, digits = 3)
 ```
 
-# Feature Preparation for KNN
+The final reference set has `r fmt(nrow(final_model$x) / 2)` records per class.
+Of the `r fmt(nrow(test))` test records, `r fmt(sum(test$y == "yes"))`
+(`r pct(mean(test$y == "yes"))`) are subscriptions. Always predicting
+**`r majority`** gets `r pct(baseline$metrics["Accuracy"])` accuracy and
+detects zero subscriptions. Precision is undefined when there are no positive
+predictions. ROC AUC measures the ranking with larger vote shares assigned to
+the positive class.
 
-## Dummy Encoding
-
-```{r}
-x_train <- model.matrix(
-  y ~ .,
-  data = train_clean
-)[, -1, drop = FALSE]
-
-x_valid <- model.matrix(
-  y ~ .,
-  data = valid_clean
-)[, -1, drop = FALSE]
-
-x_test <- model.matrix(
-  y ~ .,
-  data = test_clean
-)[, -1, drop = FALSE]
-
-x_train <- as.data.frame(x_train)
-x_valid <- as.data.frame(x_valid)
-x_test  <- as.data.frame(x_test)
-
-colnames(x_train) <- make.names(
-  colnames(x_train),
-  unique = TRUE
-)
-
-colnames(x_valid) <- make.names(
-  colnames(x_valid),
-  unique = TRUE
-)
-
-colnames(x_test) <- make.names(
-  colnames(x_test),
-  unique = TRUE
-)
+```{r metrics-figure}
+metrics_order <- c("Balanced accuracy", "Sensitivity", "Specificity", "Accuracy", "F1", "AUC")
+plot_data <- as.data.frame(as.table(comparison[, metrics_order]))
+names(plot_data) <- c("Model", "Metric", "Score")
+p_metrics <- ggplot(plot_data, aes(Score, Metric, shape = Model, colour = Model)) +
+  geom_point(size = 3.3, position = position_dodge(width = 0.38)) +
+  scale_colour_manual(values = c("KNN" = "#1b6267", "Majority class" = "#9b512f")) +
+  scale_x_continuous(breaks = seq(0, 1, 0.2), limits = c(0, 1)) +
+  scale_y_discrete(limits = rev(metrics_order)) +
+  labs(title = "What changes when the model looks for subscribers?",
+       x = "Held-out score", y = NULL) +
+  theme_minimal(base_size = 13) + theme(legend.position = "bottom", legend.title = element_blank())
+ggsave(file.path(images, "knn_test_metrics.png"), p_metrics, width = 7.5, height = 4.4, dpi = 140, bg = "white")
 ```
 
-## Align Predictor Columns
+![KNN and the majority baseline on six held-out metrics, including sensitivity and balanced accuracy.](../docs/images/knn_test_metrics.png)
 
-```{r}
-missing_valid <- setdiff(
-  colnames(x_train),
-  colnames(x_valid)
-)
+### Which predictions were wrong?
 
-for (col in missing_valid) {
-  x_valid[[col]] <- 0
-}
-
-missing_test <- setdiff(
-  colnames(x_train),
-  colnames(x_test)
-)
-
-for (col in missing_test) {
-  x_test[[col]] <- 0
-}
-
-x_valid <- x_valid[
-  ,
-  colnames(x_train),
-  drop = FALSE
-]
-
-x_test <- x_test[
-  ,
-  colnames(x_train),
-  drop = FALSE
-]
-
-y_train <- factor(
-  train_clean$y,
-  levels = c("no", "yes")
-)
-
-y_valid <- factor(
-  valid_clean$y,
-  levels = c("no", "yes")
-)
-
-y_test <- factor(
-  test_clean$y,
-  levels = c("no", "yes")
-)
+```{r confusion}
+knitr::kable(result$counts, col.names = c("Predicted no", "Predicted yes"),
+             caption = "Rows give the observed subscription outcome.")
+cells <- as.data.frame(result$counts)
+cells$label <- fmt(cells$Freq)
+p_cm <- ggplot(cells, aes(Predicted, Actual, fill = Freq)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = label, colour = Freq > max(Freq) / 2), size = 6) +
+  scale_colour_manual(values = c("FALSE" = "#15292b", "TRUE" = "white"), guide = "none") +
+  scale_fill_gradient(low = "#e5f1ea", high = "#18595c", guide = "none") +
+  scale_y_discrete(limits = c("yes", "no")) + coord_equal() +
+  labs(title = "Subscription predictions on the test set", x = "Predicted outcome", y = "Observed outcome") +
+  theme_minimal(base_size = 13) + theme(panel.grid = element_blank())
+ggsave(file.path(images, "knn_confusion_matrix.png"), p_cm, width = 6, height = 4.2, dpi = 140, bg = "white")
 ```
 
-## Remove Near-Zero-Variance Predictors
+![Observed versus predicted subscription counts. The two off-diagonal cells are the errors.](../docs/images/knn_confusion_matrix.png)
 
-```{r}
-nzv <- nearZeroVar(x_train)
+KNN detected **`r fmt(result$counts["yes", "yes"])`** subscriptions and missed
+**`r fmt(result$counts["yes", "no"])`**. It also flagged **`r fmt(result$counts["no", "yes"])`**
+non-subscribers. Of the records predicted to subscribe, **`r pct(result$metrics["Precision"])`** did.
 
-if (length(nzv) > 0) {
-  x_train <- x_train[
-    ,
-    -nzv,
-    drop = FALSE
-  ]
+## Limits of the comparison
 
-  x_valid <- x_valid[
-    ,
-    -nzv,
-    drop = FALSE
-  ]
+The course split spans the same historical campaigns. Customer identifiers are
+unavailable, so it cannot establish performance on new customers or future
+campaigns. Exact duplicate rows are identifiable even without an ID.
 
-  x_test <- x_test[
-    ,
-    -nzv,
-    drop = FALSE
-  ]
-}
+```{r overlap}
+# Keep the first copy of each full record, giving precedence to development rows.
+unique_holdout <- !tail(duplicated(rbind(development, test)), nrow(test))
+overlap_check <- evaluate_votes(test$y[unique_holdout], test_votes[unique_holdout, ])
 ```
 
-# Class Imbalance Handling
+As a sensitivity check after scoring, excluding test records repeated in development
+or earlier in the test file removes `r sum(!unique_holdout)` rows. On the remaining
+`r fmt(sum(unique_holdout))` rows, balanced accuracy is
+`r sprintf("%.3f", overlap_check$metrics["Balanced accuracy"])`. The primary results above
+include the full supplied test set.
 
-The majority class is undersampled in the model-training subset so that KNN is trained on a balanced sample.
+## Reproduction environment
 
-```{r}
-train_knn_full <- data.frame(
-  y = y_train,
-  x_train
-)
-
-train_yes <- train_knn_full[
-  train_knn_full$y == "yes",
-]
-
-train_no <- train_knn_full[
-  train_knn_full$y == "no",
-]
-
-n_yes <- nrow(train_yes)
-
-set.seed(123)
-
-train_no_sample <- train_no[
-  sample(
-    seq_len(nrow(train_no)),
-    n_yes
-  ),
-]
-
-train_knn_balanced <- rbind(
-  train_yes,
-  train_no_sample
-)
-
-train_knn_balanced <- train_knn_balanced[
-  sample(
-    seq_len(nrow(train_knn_balanced))
-  ),
-]
-
-x_train_knn <- as.matrix(
-  train_knn_balanced[, -1]
-)
-
-y_train_knn <- factor(
-  train_knn_balanced$y,
-  levels = c("no", "yes")
-)
-
-x_valid_knn <- as.matrix(x_valid)
-x_test_knn  <- as.matrix(x_test)
-
-table(y_train_knn)
+```{r versions, echo=FALSE}
+packages <- c("caret", "class", "recipes", "pROC", "ggplot2", "knitr", "rmarkdown")
+versions <- vapply(packages, function(p) as.character(packageVersion(p)), character(1))
+knitr::kable(data.frame(Software = c("R", "Pandoc", packages),
+                        Version = c(as.character(getRversion()), as.character(rmarkdown::pandoc_version()), versions)))
 ```
-
-# KNN Evaluation Function
-
-```{r}
-evaluate_knn <- function(
-  x_eval,
-  y_eval,
-  dataset_name,
-  k_val
-) {
-
-  pred_raw <- knn(
-    train = x_train_knn,
-    test = x_eval,
-    cl = y_train_knn,
-    k = k_val,
-    prob = TRUE
-  )
-
-  vote_prob <- attr(
-    pred_raw,
-    "prob"
-  )
-
-  pred <- factor(
-    as.character(pred_raw),
-    levels = c("no", "yes")
-  )
-
-  y_eval <- factor(
-    y_eval,
-    levels = c("no", "yes")
-  )
-
-  # class::knn returns the vote proportion for the predicted class.
-  # Convert it into a score for the positive ("yes") class.
-  yes_prob <- ifelse(
-    pred == "yes",
-    vote_prob,
-    1 - vote_prob
-  )
-
-  cm <- confusionMatrix(
-    pred,
-    y_eval,
-    positive = "yes"
-  )
-
-  auc_value <- pROC::auc(
-    pROC::roc(
-      response = y_eval,
-      predictor = yes_prob,
-      levels = c("no", "yes"),
-      quiet = TRUE
-    )
-  )
-
-  data.frame(
-    Dataset = dataset_name,
-    k = k_val,
-    Bal_Acc = as.numeric(
-      cm$byClass["Balanced Accuracy"]
-    ),
-    AUC = as.numeric(auc_value),
-    F1 = as.numeric(
-      cm$byClass["F1"]
-    ),
-    Sens = as.numeric(
-      cm$byClass["Sensitivity"]
-    ),
-    Spec = as.numeric(
-      cm$byClass["Specificity"]
-    ),
-    Acc = as.numeric(
-      cm$overall["Accuracy"]
-    )
-  )
-}
-```
-
-# Model Selection
-
-Multiple values of `k` are evaluated on the validation subset only. The value with the highest balanced accuracy is selected for the final model.
-
-```{r}
-k_values <- c(
-  5,
-  11,
-  21,
-  31,
-  41
-)
-
-knn_valid_results <- map_df(
-  k_values,
-  function(k_val) {
-    evaluate_knn(
-      x_eval = x_valid_knn,
-      y_eval = y_valid,
-      dataset_name = "Validation",
-      k_val = k_val
-    )
-  }
-)
-
-knn_valid_results <- knn_valid_results %>%
-  arrange(desc(Bal_Acc))
-
-knn_valid_results
-
-best_k <- knn_valid_results %>%
-  slice(1) %>%
-  pull(k)
-
-best_k
-```
-
-# Final Held-Out Test Evaluation
-
-The selected value of `k` is evaluated once on the provided held-out test dataset.
-
-```{r}
-knn_final_results <- bind_rows(
-  evaluate_knn(
-    x_valid_knn,
-    y_valid,
-    "Validation",
-    best_k
-  ),
-  evaluate_knn(
-    x_test_knn,
-    y_test,
-    "Test",
-    best_k
-  )
-)
-
-knn_final_results
-```
-
-## Final Test Predictions
-
-```{r}
-knn_test_pred_raw <- knn(
-  train = x_train_knn,
-  test = x_test_knn,
-  cl = y_train_knn,
-  k = best_k,
-  prob = TRUE
-)
-
-knn_test_pred <- factor(
-  as.character(knn_test_pred_raw),
-  levels = c("no", "yes")
-)
-
-knn_test_cm <- confusionMatrix(
-  knn_test_pred,
-  y_test,
-  positive = "yes"
-)
-
-knn_test_cm
-```
-
-# Visualizations
-
-Create the output directory if it does not already exist.
-
-```{r}
-dir.create(
-  "../docs/images",
-  recursive = TRUE,
-  showWarnings = FALSE
-)
-```
-
-## Validation Performance by k
-
-```{r}
-p_k <- ggplot(
-  knn_valid_results,
-  aes(
-    x = k,
-    y = Bal_Acc
-  )
-) +
-  geom_line() +
-  geom_point(size = 3) +
-  geom_vline(
-    xintercept = best_k,
-    linetype = "dashed"
-  ) +
-  annotate(
-    "text",
-    x = best_k,
-    y = max(knn_valid_results$Bal_Acc),
-    label = paste0(
-      "Selected k = ",
-      best_k
-    ),
-    vjust = -1,
-    hjust = 0.5
-  ) +
-  labs(
-    title = "KNN Validation Performance by k",
-    x = "Number of Neighbors (k)",
-    y = "Balanced Accuracy"
-  ) +
-  theme_minimal()
-
-p_k
-
-ggsave(
-  "../docs/images/knn_validation_by_k.png",
-  plot = p_k,
-  width = 8,
-  height = 5,
-  dpi = 300
-)
-```
-
-## Final Test Metrics
-
-```{r}
-test_metrics <- knn_final_results %>%
-  filter(Dataset == "Test") %>%
-  select(
-    Acc,
-    Sens,
-    Spec,
-    Bal_Acc,
-    F1,
-    AUC
-  ) %>%
-  pivot_longer(
-    cols = everything(),
-    names_to = "Metric",
-    values_to = "Value"
-  )
-
-test_metrics$Metric <- factor(
-  test_metrics$Metric,
-  levels = c(
-    "Acc",
-    "Sens",
-    "Spec",
-    "Bal_Acc",
-    "F1",
-    "AUC"
-  ),
-  labels = c(
-    "Accuracy",
-    "Sensitivity",
-    "Specificity",
-    "Balanced Accuracy",
-    "F1 Score",
-    "AUC"
-  )
-)
-
-p_metrics <- ggplot(
-  test_metrics,
-  aes(
-    x = Metric,
-    y = Value
-  )
-) +
-  geom_col() +
-  geom_text(
-    aes(
-      label = sprintf(
-        "%.3f",
-        Value
-      )
-    ),
-    vjust = -0.4
-  ) +
-  coord_cartesian(
-    ylim = c(0, 1)
-  ) +
-  labs(
-    title = paste0(
-      "Final KNN Test Performance (k = ",
-      best_k,
-      ")"
-    ),
-    x = NULL,
-    y = "Score"
-  ) +
-  theme_minimal() +
-  theme(
-    axis.text.x = element_text(
-      angle = 35,
-      hjust = 1
-    )
-  )
-
-p_metrics
-
-ggsave(
-  "../docs/images/knn_test_metrics.png",
-  plot = p_metrics,
-  width = 9,
-  height = 5,
-  dpi = 300
-)
-```
-
-## Confusion Matrix Heatmap
-
-```{r}
-cm_table <- table(
-  Actual = y_test,
-  Predicted = knn_test_pred
-)
-
-cm_df <- as.data.frame(
-  cm_table
-)
-
-p_cm <- ggplot(
-  cm_df,
-  aes(
-    x = Predicted,
-    y = Actual,
-    fill = Freq
-  )
-) +
-  geom_tile() +
-  geom_text(
-    aes(label = Freq),
-    size = 6
-  ) +
-  guides(fill = "none") +
-  labs(
-    title = paste0(
-      "Held-Out Test Confusion Matrix (k = ",
-      best_k,
-      ")"
-    ),
-    x = "Predicted Class",
-    y = "Actual Class"
-  ) +
-  theme_minimal()
-
-p_cm
-
-ggsave(
-  "../docs/images/knn_confusion_matrix.png",
-  plot = p_cm,
-  width = 6,
-  height = 5,
-  dpi = 300
-)
-```
-
-# Conclusion
-
-This pipeline keeps model selection and final evaluation separate: `k` is selected using validation balanced accuracy, and the selected KNN model is then evaluated on the held-out test dataset.
-
-The workflow also standardizes numeric predictors using training-set statistics only, aligns encoded predictors across datasets, removes near-zero-variance features, and balances the model-training subset before fitting KNN.
